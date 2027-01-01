@@ -4,7 +4,7 @@ import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 const { chromium } = process.env.PLAYWRIGHT_MODULE ? await import(pathToFileURL(process.env.PLAYWRIGHT_MODULE).href) : await import("playwright-core");
 let remote = { accounts: [], txs: [], subs: [], policies: [], loans: [], savings: [], snaps: [], warn: { pct: 80 }, cats: { 支出: [["📦", "其他"]], 收入: [["💼", "工资"]] } };
-let writes = 0, readStatus = 200;
+let writes = 0, readStatus = 200, failWrite = false;
 const checks = [], errors = [];
 const host = `<!doctype html><html><head><link rel="stylesheet" href="/index.css"><style>html,body{margin:0;height:100%}#view{height:100%;width:100%}.dock__item{display:none}</style></head><body><div class="dock__item" data-type="assetDock"></div><div id="view"></div>
 <script>
@@ -27,6 +27,7 @@ const server = createServer(async (req, res) => {
         res.setHeader("Cache-Control", "no-store");
         const chunks = []; for await (const chunk of req) chunks.push(chunk);
         if (path === "/api/file/getFile") { res.writeHead(readStatus, { "Content-Type": "application/json" }); res.end(JSON.stringify(remote)); return; }
+        if (path === "/mock-write" && failWrite) { res.end('{"code":1}'); return; }
         if (path === "/mock-write") { remote = JSON.parse(Buffer.concat(chunks)); writes++; res.end('{"code":0}'); return; }
         if (path === "/index.js" || path === "/index.css") { res.setHeader("Content-Type", path.endsWith("css") ? "text/css" : "text/javascript"); res.end(await readFile("dev" + path)); return; }
         res.setHeader("Content-Type", "text/html; charset=utf-8"); res.end(host);
@@ -109,6 +110,33 @@ try {
     assert.equal(writes,1); assert.equal(JSON.stringify(remote),latest);
     assert.equal(await page.locator('#as-sub-name').inputValue(),'读取失败时草稿');
     checks.push("启动读取失败时停止写入，原账本和草稿均保留");
+    readStatus = 200;
+    remote.accounts = [{ name: "现金", type: "现金", g: "现金流", bal: 100 }];
+    await page.reload(); await page.waitForFunction(() => window.ready);
+    await page.locator('[data-pg="tx"]').click();
+    const baseWrites = writes;
+    for (const quick of [false, true]) {
+        if (quick) await page.evaluate(() => bars.find(b => b.title === "快速记一笔").callback());
+        const amount = page.locator(quick ? '.asm-form [data-role="amt"]' : '#as-amt');
+        const submit = page.locator(quick ? '.asm-form [data-role="submit"]' : '#as-tx-add');
+        await amount.fill("10");
+        await page.evaluate(() => notices.length = 0);
+        failWrite = true;
+        await submit.click();
+        await page.waitForFunction(() => notices.some(n => n.includes("账本保存失败")));
+        assert.equal(await amount.inputValue(), "10");
+        assert.equal(await page.evaluate(() => notices.some(n => n.includes("已记账"))), false);
+        assert.equal(await page.evaluate(() => plugin.state.accounts[0].bal), remote.accounts[0].bal);
+        assert.equal(await page.evaluate(() => plugin.state.txs.length), remote.txs.length);
+        failWrite = false;
+        await submit.evaluate(button => { button.click(); button.click(); });
+        await page.waitForFunction(() => notices.some(n => n.includes("已记账")));
+        const count = quick ? 2 : 1;
+        assert.equal(remote.txs.length, count);
+        assert.equal(remote.accounts[0].bal, 100 - count * 10);
+        assert.equal(writes, baseWrites + count);
+        checks.push((quick ? "快速" : "桌面") + "记账失败保留输入，重试连点只扣一次");
+    }
     assert.deepEqual(errors,[]);
     await writeFile('reports/browser-sync-result.json',JSON.stringify({passed:checks.length,checks,errors},null,2));
     console.log(JSON.stringify({passed:checks.length,checks,errors},null,2));

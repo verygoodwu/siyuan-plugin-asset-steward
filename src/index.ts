@@ -23,6 +23,7 @@ export default class AssetStewardPlugin extends Plugin {
     private dockHookElement: HTMLElement | null = null;
     private notice: HTMLElement | null = null;
     private quickDialogOpen = false;
+    private saving = false;
 
     async onload() {
         this.bootAt = Date.now();
@@ -195,9 +196,11 @@ export default class AssetStewardPlugin extends Plugin {
 
     /* ---------- 持久化 ---------- */
     private async saveAll() {
+        if (this.saving) return false;
+        this.saving = true;
         try {
             this.recordSnap();
-            await this.sync.save();
+            await this.sync.save({ rollbackOnFailure: true });
             this.updateSyncNotice();
             return true;
         } catch (e) {
@@ -205,13 +208,15 @@ export default class AssetStewardPlugin extends Plugin {
             showMessage("资产管家：" + (e as Error).message, 6000, "error");
             this.updateSyncNotice();
             return false;
+        } finally {
+            this.saving = false;
         }
     }
 
     async onDataChanged() {
         if (this.lifecycle.signal.aborted) return;
         try {
-            const result = await this.sync.receive(() => !this.quickDialogOpen && !this.fullView?.hasDraft() && !this.mobileView?.hasDraft());
+            const result = await this.sync.receive(() => !this.saving && !this.quickDialogOpen && !this.fullView?.hasDraft() && !this.mobileView?.hasDraft());
             if (this.lifecycle.signal.aborted) return;
             if (result === "applied") { this.fullView?.refresh(); this.mobileView?.refresh(); }
             this.updateSyncNotice();
@@ -247,6 +252,7 @@ export default class AssetStewardPlugin extends Plugin {
             save: () => this.saveAll(),
             toast: (msg, type) => showMessage(msg, 3000, (type as any) || "info"),
             canMutate: () => {
+                if (this.saving) return false;
                 if (this.sync?.ready && !this.sync.pending) return true;
                 this.updateSyncNotice();
                 showMessage("请先加载同步更新；当前输入已保留", 4000, "info");
@@ -374,7 +380,7 @@ export default class AssetStewardPlugin extends Plugin {
             if (!this.fullHost().canMutate?.()) return;
             const q = (r: string) => form.querySelector(`[data-role="${r}"]`) as HTMLInputElement | HTMLSelectElement;
             const v = parseFloat(q("amt").value);
-            if (!v || v <= 0) { showMessage("请输入有效金额", 2500, "error"); return; }
+            if (!Number.isFinite(v) || v <= 0) { showMessage("请输入有效金额", 2500, "error"); return; }
             if (!q("acct").value) { showMessage("请先在「资产」页添加账户", 3000, "error"); return; }
             const tx = {
                 d: q("date").value || today(),
@@ -387,14 +393,27 @@ export default class AssetStewardPlugin extends Plugin {
             this.state.txs.unshift(tx);
             const acct = this.state.accounts.find(a => a.name === tx.a);
             if (acct) acct.bal += tx.v;
-            this.recordSnap();
-            if (!await this.saveAll()) return;
+            const submit = form.querySelector<HTMLButtonElement>('[data-role="submit"]')!;
+            submit.disabled = true;
+            form.inert = true;
+            try {
+                if (!await this.saveAll()) return;
+            } finally {
+                form.inert = false;
+                submit.disabled = false;
+            }
+            this.fullView?.onQuickSaved?.();
             showMessage("已记账 ¥" + Math.abs(v).toLocaleString(), 2000);
             onDone();
         });
     }
 
     private openQuickAdd() {
+        if (this.quickDialogOpen || this.saving) return;
+        if (this.fullEl?.querySelector<HTMLElement>("#as-del")?.style.display === "flex") {
+            showMessage("请先处理删除确认", 2500, "info");
+            return;
+        }
         this.quickDialogOpen = true;
         const dlg = new Dialog({
             title: "资产管家 · 快速记一笔",

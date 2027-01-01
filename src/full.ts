@@ -21,6 +21,7 @@ export interface FullHost {
 export interface FullView {
     hasDraft(): boolean;
     refresh(discardDraft?: boolean): void;
+    onQuickSaved?(): void;
     destroy(): void;
 }
 
@@ -35,6 +36,15 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         if (!cleanInputs.has(input)) cleanInputs.set(input, inputValue(input));
     });
     const S = H.state;
+    async function persist() {
+        // A slow write must not clear text entered for another operation.
+        el.inert = true;
+        try {
+            return await H.save() !== false;
+        } finally {
+            el.inert = false;
+        }
+    }
     /* ---------- 页面内可变状态 ---------- */
     let curPg = "dash";
     let curType: "支出" | "收入" = "支出", curCat = S.cats["支出"][0][1], editing = -1;
@@ -178,17 +188,18 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         }).join("") : '<tr><td colspan="7" class="empty">没有匹配的流水</td></tr>';
         fillMonth();
     }
-    function addTx() {
-        if (editing >= 0) { saveEdit(); return; }
+    async function addTx() {
+        if (editing >= 0) return saveEdit();
         const v = parseFloat(($("as-amt") as HTMLInputElement).value);
-        if (!v || v <= 0) { H.toast("请输入有效金额", "error"); return; }
+        if (!Number.isFinite(v) || v <= 0) { H.toast("请输入有效金额", "error"); return; }
         const d = ($("as-date") as HTMLInputElement).value || today();
         const a = ($("as-acct") as HTMLSelectElement).value;
         if (!a) { H.toast("请先在「资产」页添加账户", "error"); return; }
         S.txs.unshift({ d, t: curType, c: curCat, a, n: ($("as-note") as HTMLInputElement).value || "—", v: curType === "收入" ? Math.abs(v) : -Math.abs(v) });
         const acct = S.accounts.find(x => x.name === a);
         if (acct) acct.bal += curType === "收入" ? Math.abs(v) : -Math.abs(v);
-        H.save(); renderTxTable(); recordSnap(); H.renderDock?.();
+        if (!await persist()) return;
+        renderTxTable(); H.renderDock?.();
         ($("as-amt") as HTMLInputElement).value = ""; ($("as-note") as HTMLInputElement).value = "";
         H.toast("已记账 " + money(Math.abs(v)));
     }
@@ -206,9 +217,9 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         if (btn) btn.textContent = "保存修改";
         $("as-p-tx")?.scrollIntoView({ behavior: "smooth" });
     }
-    function saveEdit() {
+    async function saveEdit() {
         const v = parseFloat(($("as-amt") as HTMLInputElement).value);
-        if (!v || v <= 0) { H.toast("请输入有效金额", "error"); return; }
+        if (!Number.isFinite(v) || v <= 0) { H.toast("请输入有效金额", "error"); return; }
         const x = S.txs[editing];
         const oldV = x.v;
         const oldA = S.accounts.find(a => a.name === x.a);
@@ -220,7 +231,8 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         if (oldA) oldA.bal -= oldV;
         const newA = S.accounts.find(a => a.name === x.a);
         if (newA) newA.bal += x.v;
-        editing = -1; H.save(); renderTxTable(); recordSnap(); H.renderDock?.();
+        if (!await persist()) return;
+        editing = -1; renderTxTable(); H.renderDock?.();
         ($("as-amt") as HTMLInputElement).value = ""; ($("as-note") as HTMLInputElement).value = "";
         (el.querySelector("#as-tx-add") as HTMLElement).textContent = "记一笔";
     }
@@ -241,13 +253,13 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         ($("as-cm-name") as HTMLInputElement).value = "";
         ($("as-cat") as HTMLElement).style.display = "flex";
     }
-    function confirmCat() {
+    async function confirmCat() {
         const name = ($("as-cm-name") as HTMLInputElement).value.trim();
         if (!name) { H.toast("请输入分类名称", "error"); return; }
         if ((S.cats[curType] || []).some(([, n]) => n === name)) { H.toast("该分类已存在", "error"); return; }
         S.cats[curType].push([cmEmoji, name]);
-        curCat = name;
-        H.save(); renderCats();
+        if (!await persist()) return;
+        curCat = name; renderCats();
         ($("as-cat") as HTMLElement).style.display = "none";
     }
 
@@ -294,7 +306,7 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         const cr = $("as-ie-credit") as HTMLElement;
         if (cr) cr.style.display = credit ? "flex" : "none";
     }
-    function saveInlineEdit(i: number) {
+    async function saveInlineEdit(i: number) {
         const a = S.accounts[i];
         const tSel = $("as-ie-type") as HTMLSelectElement;
         const custInp = $("as-ie-custom") as HTMLInputElement;
@@ -313,8 +325,8 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         a.bal = credit ? -Math.abs(bal) : bal;
         if (credit) { a.limit = limit; a.cap = parseFloat(($("as-ie-cap") as HTMLInputElement).value) || 0; }
         else { delete a.limit; delete a.cap; }
-        inlineEditIdx = null;
-        H.save(); renderAssetsPage(); H.renderDock?.();
+        if (!await persist()) return;
+        inlineEditIdx = null; renderAssetsPage(); H.renderDock?.();
     }
     function inlineAddRow(g: string): string {
         if (inlineAddGroup !== g) {
@@ -346,7 +358,7 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         const cr = $("as-ia-credit") as HTMLElement;
         if (cr) cr.style.display = credit ? "flex" : "none";
     }
-    function confirmInlineAdd(g: string) {
+    async function confirmInlineAdd(g: string) {
         const tSel = $("as-ia-type") as HTMLSelectElement;
         const custInp = $("as-ia-custom") as HTMLInputElement;
         const typeName = tSel.value === "自定义" ? ((custInp?.value || "").trim() || "自定义") : tSel.value;
@@ -359,16 +371,17 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         const a: Acct = { name, g, type: typeName, bal: credit ? -Math.abs(bal) : bal };
         if (credit) { a.limit = limit; a.cap = parseFloat(($("as-ia-cap") as HTMLInputElement).value) || 0; }
         S.accounts.push(a);
-        inlineAddGroup = null;
-        H.save(); renderAssetsPage(); H.renderDock?.();
+        if (!await persist()) return;
+        inlineAddGroup = null; renderAssetsPage(); H.renderDock?.();
     }
-    function moveAcct(i: number, dir: number) {
+    async function moveAcct(i: number, dir: number) {
         const g = S.accounts[i].g;
         let j = i + dir;
         while (j >= 0 && j < S.accounts.length && S.accounts[j].g !== g) j += dir;
         if (j < 0 || j >= S.accounts.length) return;
         [S.accounts[i], S.accounts[j]] = [S.accounts[j], S.accounts[i]];
-        H.save(); renderAssetsPage();
+        if (!await persist()) return;
+        renderAssetsPage();
     }
     function renderAssetsPage() {
         const pg = $("as-p-asset")!;
@@ -599,16 +612,6 @@ export function mountFull(el: HTMLElement, H: FullHost) {
             return null;
         }).filter(Boolean) as string[];
     }
-    function netWorth(): number {
-        return S.accounts.reduce((s, a) => s + a.bal, 0);
-    }
-    function recordSnap() {
-        const d = today();
-        const last = S.snaps[S.snaps.length - 1];
-        if (!last || last.d !== d) S.snaps.push({ d, v: netWorth() });
-        else last.v = netWorth();
-        if (S.snaps.length > 366) S.snaps = S.snaps.slice(-366);
-    }
     function renderDash() {
         const pg = $("as-p-dash")!;
         const asset = S.accounts.filter(a => a.bal > 0).reduce((s, a) => s + a.bal, 0);
@@ -831,12 +834,16 @@ export function mountFull(el: HTMLElement, H: FullHost) {
     /* ---------- 事件委托 ---------- */
     // A pending remote version must be loaded before any index-based mutation.
     const guardAction = (event: Event) => {
-        const button = (event.target as HTMLElement).closest<HTMLElement>("[data-act],[data-inp]");
+        const button = (event.target as HTMLElement).closest<HTMLElement>("[data-act],[data-inp],[data-chg]");
         if (!button || !H.canMutate) return;
         const action = button.dataset.act || button.dataset.inp || "";
         if (["csv", "tpl", "pickCat", "pickEmoji", "catClose", "cancelIe", "iaCancel", "cancelLn", "cancelSv"].includes(action)) return;
         if (["delClose", "depClose"].includes(action) && button.dataset.ok === "0") return;
-        if (!H.canMutate()) { event.preventDefault(); event.stopImmediatePropagation(); }
+        if (!H.canMutate()) {
+            if (event.type === "change" && button.dataset.chg && button instanceof HTMLInputElement) button.checked = !button.checked;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }
     };
     const guardedClick = "click", guardedChange = "change";
     el.addEventListener(guardedClick, guardAction, { capture: true, signal: lifetime.signal });
@@ -847,7 +854,7 @@ export function mountFull(el: HTMLElement, H: FullHost) {
         const nb = (e.target as HTMLElement).closest("#as-nav button") as HTMLElement | null;
         if (nb && nb.dataset.pg) setPg(nb.dataset.pg);
     });
-    listen("click", (e: Event) => {
+    listen("click", async (e: Event) => {
         const t = (e.target as HTMLElement).closest("[data-act]") as HTMLElement | null;
         if (!t) return;
         const act = t.dataset.act!;
@@ -866,9 +873,9 @@ export function mountFull(el: HTMLElement, H: FullHost) {
             case "catClose": ($("as-cat") as HTMLElement).style.display = "none"; break;
             case "txAdd": addTx(); break;
             case "editTx": editTx(i); break;
-            case "delTx": if (S.txs[i].sourceKey) { H.toast("计划生成的流水不可直接删除，以免与计划和贷款余额不一致", "error"); break; } confirmDel("删除这笔流水？", () => { const x = S.txs[i]; const a = S.accounts.find(ac => ac.name === x.a); if (a) a.bal -= x.v; S.txs.splice(i, 1); H.save(); renderTxTable(); recordSnap(); H.renderDock?.(); }); break;
+            case "delTx": if (S.txs[i].sourceKey) { H.toast("计划生成的流水不可直接删除，以免与计划和贷款余额不一致", "error"); break; } confirmDel("删除这笔流水？", async () => { const x = S.txs[i]; const a = S.accounts.find(ac => ac.name === x.a); if (a) a.bal -= x.v; S.txs.splice(i, 1); if (!await persist()) return; renderTxTable(); H.renderDock?.(); }); break;
             case "csv": exportCSV(); break;
-            case "clearTx": if (S.txs.some(t => t.sourceKey)) { H.toast("包含计划收付流水，不能直接清空", "error"); break; } confirmDel("清空全部流水？", () => { S.txs = []; H.save(); renderTxTable(); recordSnap(); H.renderDock?.(); }); break;
+            case "clearTx": if (S.txs.some(t => t.sourceKey)) { H.toast("包含计划收付流水，不能直接清空", "error"); break; } confirmDel("清空全部流水？", async () => { S.txs = []; if (!await persist()) return; renderTxTable(); H.renderDock?.(); }); break;
             case "toggleAssetEdit":
                 assetEditMode = !assetEditMode;
                 inlineAddGroup = null; inlineEditIdx = null;
@@ -881,10 +888,10 @@ export function mountFull(el: HTMLElement, H: FullHost) {
             case "iaSave": confirmInlineAdd(t.dataset.g!); break;
             case "moveUp": moveAcct(i, -1); break;
             case "moveDown": moveAcct(i, 1); break;
-            case "delAcct": confirmDel(`删除账户「${S.accounts[i].name}」？`, () => { S.accounts.splice(i, 1); H.save(); renderAssetsPage(); H.renderDock?.(); }); break;
+            case "delAcct": confirmDel(`删除账户「${S.accounts[i].name}」？`, async () => { S.accounts.splice(i, 1); if (!await persist()) return; renderAssetsPage(); H.renderDock?.(); }); break;
             case "delClose": {
                 if (t.dataset.ok === "1") {
-                    if (($("as-del-skip") as HTMLInputElement).checked) { S.warn.delSkip = today(); H.save(); }
+                    if (($("as-del-skip") as HTMLInputElement).checked) { S.warn.delSkip = today(); }
                     const fn = delFn; delFn = null;
                     ($("as-del") as HTMLElement).style.display = "none";
                     if (fn) fn();
@@ -897,10 +904,11 @@ export function mountFull(el: HTMLElement, H: FullHost) {
             case "depClose": {
                 if (t.dataset.ok === "1") {
                     const v = parseFloat(($("as-dep-amt") as HTMLInputElement).value);
-                    if (!v || v <= 0) { H.toast("请输入有效金额", "error"); return; }
+                    if (!Number.isFinite(v) || v <= 0) { H.toast("请输入有效金额", "error"); return; }
                     const s = S.savings[depIdx];
                     s.saved = Math.min(s.target, s.saved + v);
-                    H.save(); renderPlanPage();
+                    if (!await persist()) return;
+                    renderPlanPage();
                 }
                 ($("as-dep") as HTMLElement).style.display = "none";
                 break;
@@ -910,27 +918,29 @@ export function mountFull(el: HTMLElement, H: FullHost) {
                 const v = parseFloat(($("as-sub-amt") as HTMLInputElement).value);
                 const next = ($("as-sub-next") as HTMLInputElement).value;
                 if (!n) { H.toast("请输入名称", "error"); return; }
-                if (!v || v <= 0) { H.toast("请输入有效金额", "error"); return; }
+                if (!Number.isFinite(v) || v <= 0) { H.toast("请输入有效金额", "error"); return; }
                 if (!next) { H.toast("请选择下次扣费日期", "error"); return; }
                 S.subs.unshift({ n, v, cyc: ($("as-sub-cyc") as HTMLSelectElement).value, next, on: true, cat: ($("as-sub-cat") as HTMLSelectElement).value });
-                H.save(); renderPlanPage();
+                if (!await persist()) return;
+                renderPlanPage();
                 ($("as-sub-name") as HTMLInputElement).value = ""; ($("as-sub-amt") as HTMLInputElement).value = "";
                 break;
             }
-            case "delSub": confirmDel(`删除订阅「${S.subs[i].n}」？`, () => { S.subs.splice(i, 1); H.save(); renderPlanPage(); }); break;
+            case "delSub": confirmDel(`删除订阅「${S.subs[i].n}」？`, async () => { S.subs.splice(i, 1); if (!await persist()) return; renderPlanPage(); }); break;
             case "addPol": {
                 const n = ($("as-pol-name") as HTMLInputElement).value.trim();
                 const v = parseFloat(($("as-pol-amt") as HTMLInputElement).value);
                 const next = ($("as-pol-next") as HTMLInputElement).value;
                 if (!n) { H.toast("请输入险种名称", "error"); return; }
-                if (!v || v <= 0) { H.toast("请输入有效保费", "error"); return; }
+                if (!Number.isFinite(v) || v <= 0) { H.toast("请输入有效保费", "error"); return; }
                 if (!next) { H.toast("请选择下次缴费日期", "error"); return; }
                 S.policies.unshift({ n, v, cyc: ($("as-pol-cyc") as HTMLSelectElement).value, next, years: ($("as-pol-years") as HTMLInputElement).value.trim() || "—", on: true });
-                H.save(); renderPlanPage();
+                if (!await persist()) return;
+                renderPlanPage();
                 ($("as-pol-name") as HTMLInputElement).value = ""; ($("as-pol-amt") as HTMLInputElement).value = "";
                 break;
             }
-            case "delPol": confirmDel(`删除保单「${S.policies[i].n}」？`, () => { S.policies.splice(i, 1); H.save(); renderPlanPage(); }); break;
+            case "delPol": confirmDel(`删除保单「${S.policies[i].n}」？`, async () => { S.policies.splice(i, 1); if (!await persist()) return; renderPlanPage(); }); break;
             case "editLn": lnEditIdx = (lnEditIdx === i) ? null : i; renderPlanPage(); break;
             case "cancelLn": lnEditIdx = null; renderPlanPage(); break;
             case "saveLn": {
@@ -946,8 +956,8 @@ export function mountFull(el: HTMLElement, H: FullHost) {
                 l.method = ($("as-le-method") as HTMLSelectElement).value;
                 l.months = months;
                 l.paid = Math.min(parseInt(($("as-le-paid") as HTMLInputElement).value) || 0, months);
-                lnEditIdx = null;
-                H.save(); renderPlanPage();
+                if (!await persist()) return;
+                lnEditIdx = null; renderPlanPage();
                 break;
             }
             case "addLoan": {
@@ -959,10 +969,11 @@ export function mountFull(el: HTMLElement, H: FullHost) {
                 if (!(rate >= 0)) { H.toast("请输入年利率", "error"); return; }
                 if (!months || months <= 0) { H.toast("请输入总期数", "error"); return; }
                 S.loans.unshift({ cat: ($("as-ln-cat") as HTMLSelectElement).value, n: ($("as-ln-name") as HTMLInputElement).value.trim(), total, rate, method: ($("as-ln-method") as HTMLSelectElement).value, months, paid: Math.min(paid, months), on: true });
-                H.save(); renderPlanPage();
+                if (!await persist()) return;
+                renderPlanPage();
                 break;
             }
-            case "delLoan": confirmDel(`删除「${S.loans[i].n || S.loans[i].cat}」还款规划？`, () => { S.loans.splice(i, 1); H.save(); renderPlanPage(); }); break;
+            case "delLoan": confirmDel(`删除「${S.loans[i].n || S.loans[i].cat}」还款规划？`, async () => { S.loans.splice(i, 1); if (!await persist()) return; renderPlanPage(); }); break;
             case "editSv": svEditIdx = (svEditIdx === i) ? null : i; renderPlanPage(); break;
             case "cancelSv": svEditIdx = null; renderPlanPage(); break;
             case "saveSv": {
@@ -977,8 +988,8 @@ export function mountFull(el: HTMLElement, H: FullHost) {
                 s.acct = ($("as-se-acct") as HTMLSelectElement).value || "未指定";
                 s.rate = parseFloat(($("as-se-rate") as HTMLInputElement).value) || 0;
                 s.deadline = ($("as-se-deadline") as HTMLInputElement).value || "—";
-                svEditIdx = null;
-                H.save(); renderPlanPage();
+                if (!await persist()) return;
+                svEditIdx = null; renderPlanPage();
                 break;
             }
             case "depSv": {
@@ -1000,20 +1011,28 @@ export function mountFull(el: HTMLElement, H: FullHost) {
                 if (!n) { H.toast("请输入计划名称", "error"); return; }
                 if (!target || target <= 0) { H.toast("请输入有效目标金额", "error"); return; }
                 S.savings.unshift({ n, target, saved: 0, monthly, rate, acct, deadline: deadline || "—" });
-                H.save(); renderPlanPage();
+                if (!await persist()) return;
+                renderPlanPage();
                 break;
             }
-            case "delSv": confirmDel(`删除储蓄计划「${S.savings[i].n}」？`, () => { S.savings.splice(i, 1); H.save(); renderPlanPage(); }); break;
+            case "delSv": confirmDel(`删除储蓄计划「${S.savings[i].n}」？`, async () => { S.savings.splice(i, 1); if (!await persist()) return; renderPlanPage(); }); break;
         }
     });
-    listen("change", (e: Event) => {
+    listen("change", async (e: Event) => {
         const t = (e.target as HTMLElement).closest("[data-chg]") as HTMLElement | null;
         if (!t) return;
         const i = +t.dataset.i!;
         switch (t.dataset.chg) {
-            case "subOn": S.subs[i].on = (t as HTMLInputElement).checked; H.save(); renderPlanPage(); break;
-            case "polOn": S.policies[i].on = (t as HTMLInputElement).checked; H.save(); renderPlanPage(); break;
-            case "loanOn": S.loans[i].on = (t as HTMLInputElement).checked; H.save(); renderPlanPage(); break;
+            case "subOn":
+            case "polOn":
+            case "loanOn": {
+                const input = t as HTMLInputElement;
+                const rows = t.dataset.chg === "subOn" ? S.subs : t.dataset.chg === "polOn" ? S.policies : S.loans;
+                rows[i].on = input.checked;
+                if (!await persist()) { input.checked = !input.checked; return; }
+                renderPlanPage();
+                break;
+            }
             case "ieCredit": ieToggleCredit(); break;
             case "iaCredit": iaToggleCredit(); break;
         }
@@ -1063,6 +1082,12 @@ export function mountFull(el: HTMLElement, H: FullHost) {
             if (el.querySelectorAll<HTMLElement>(".asm-mask").length && Array.from(el.querySelectorAll<HTMLElement>(".asm-mask")).some(mask => mask.style.display !== "none")) return true;
             if (el.contains(document.activeElement) && document.activeElement?.matches("input,select,textarea")) return true;
             return Array.from(el.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(".page.active input,.page.active select,.page.active textarea")).some(input => cleanInputs.has(input) && cleanInputs.get(input) !== inputValue(input));
+        },
+        onQuickSaved() {
+            // Quick entry prepends one row. Keep editing the original transaction.
+            if (editing >= 0) editing++;
+            if (curPg === "tx") renderTxTable();
+            else if (!this.hasDraft()) this.refresh();
         },
         refresh(discardDraft = false) {
             if (discardDraft) { editing = -1; inlineEditIdx = null; inlineAddGroup = null; lnEditIdx = null; svEditIdx = null; delFn = null;

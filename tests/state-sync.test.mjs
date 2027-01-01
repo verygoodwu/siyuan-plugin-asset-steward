@@ -78,3 +78,39 @@ test("an existing remote copy of the desired state is acknowledged without rewri
     const f = setup(); await f.sync.initialize(); f.local.subs.push({ n: "same" }); f.remote = clone(f.local);
     assert.equal(await f.sync.save(), false); assert.equal(f.writes, 0); assert.equal(f.sync.pending, false);
 });
+
+test("UI rolls back balance, snapshots and new fields on failure; a retry applies once", async () => {
+    const f = setup();
+    f.remote.accounts = [{ name: "cash", bal: 100 }];
+    await f.sync.initialize();
+    const before = clone(f.local);
+    const edit = () => {
+        f.local.txs.unshift({ v: -10 });
+        f.local.accounts[0].bal -= 10;
+        f.local.snaps.push({ d: "2026-01-01", v: 90 });
+        f.local.settlements = ["example"];
+    };
+    edit(); f.failWrite(true);
+    await assert.rejects(f.sync.save({ rollbackOnFailure: true }), /offline/);
+    assert.deepEqual(f.local, before);
+    f.failWrite(false); edit();
+    assert.equal(await f.sync.save({ rollbackOnFailure: true }), true);
+    assert.equal(f.remote.txs.length, 1);
+    assert.equal(f.remote.accounts[0].bal, 90);
+});
+
+test("lost write acknowledgement followed by retry does not append a second transaction", async () => {
+    const local = seed(); let remote = seed(), writes = 0, loseRead = false;
+    const sync = new StateSync(local, async () => {
+        if (loseRead) { loseRead = false; throw Error("verification offline"); }
+        return clone(remote);
+    }, async state => { remote = clone(state); writes++; loseRead = true; });
+    await sync.initialize();
+    local.txs.unshift({ v: -10 });
+    await assert.rejects(sync.save({ rollbackOnFailure: true }), /verification offline/);
+    assert.equal(local.txs.length, 0);
+    local.txs.unshift({ v: -10 });
+    assert.equal(await sync.save({ rollbackOnFailure: true }), false);
+    assert.deepEqual(remote.txs, [{ v: -10 }]);
+    assert.equal(writes, 1);
+});

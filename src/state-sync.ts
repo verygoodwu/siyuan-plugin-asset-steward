@@ -60,28 +60,44 @@ export class StateSync {
         if (raw !== null) this.initiallyMissing = false;
         this.apply(this.decode(raw));
     }); }
-    save(): Promise<boolean> {
+    // The UI serializes submissions and keeps the user's draft in the form.
+    // Restore the last confirmed ledger before the next queued receive/save runs.
+    save({ rollbackOnFailure = false } = {}): Promise<boolean> {
         return this.serial(async () => {
-            if (!this.ready) throw new Error("账本读取失败，已停止保存");
-            const snapshot: AppState = JSON.parse(JSON.stringify(this.state));
-            const desired = stateKey(snapshot);
-            if (desired === this.baseline) return false;
-            const rawRemote = await this.read();
-            if (rawRemote === null && !this.initiallyMissing) throw new Error("账本文件已不存在，已停止保存");
-            if (rawRemote !== null) this.initiallyMissing = false;
-            const remote = stateKey(this.decode(rawRemote));
-            if (remote === desired) { this.baseline = desired; this.pending = false; return false; }
-            if (remote !== this.baseline) { this.pending = true; throw new SyncConflictError(); }
-            await this.write(snapshot);
-            if (stateKey(this.decode(await this.read())) !== desired) {
-                this.pending = true;
-                throw new SyncConflictError();
+            try {
+                return await this.writeChanges();
+            } catch (error) {
+                if (rollbackOnFailure && this.ready) {
+                    const confirmed = JSON.parse(this.baseline) as AppState;
+                    for (const key of ["recurring", "settlements"] as const) {
+                        if (!(key in confirmed)) delete this.state[key];
+                    }
+                    Object.assign(this.state, confirmed);
+                }
+                throw error;
             }
-            this.baseline = desired;
-            this.initiallyMissing = false;
-            this.pending = false;
-            return true;
         });
+    }
+    private async writeChanges(): Promise<boolean> {
+        if (!this.ready) throw new Error("账本读取失败，已停止保存");
+        const snapshot: AppState = JSON.parse(JSON.stringify(this.state));
+        const desired = stateKey(snapshot);
+        if (desired === this.baseline) return false;
+        const rawRemote = await this.read();
+        if (rawRemote === null && !this.initiallyMissing) throw new Error("账本文件已不存在，已停止保存");
+        if (rawRemote !== null) this.initiallyMissing = false;
+        const remote = stateKey(this.decode(rawRemote));
+        if (remote === desired) { this.baseline = desired; this.pending = false; return false; }
+        if (remote !== this.baseline) { this.pending = true; throw new SyncConflictError(); }
+        await this.write(snapshot);
+        if (stateKey(this.decode(await this.read())) !== desired) {
+            this.pending = true;
+            throw new SyncConflictError();
+        }
+        this.baseline = desired;
+        this.initiallyMissing = false;
+        this.pending = false;
+        return true;
     }
 }
 
